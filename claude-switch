@@ -2,12 +2,18 @@
 # claude-switch — swap the Claude desktop app + `claude` CLI login between saved accounts.
 # Settings, skills, plugins, hooks, CLAUDE.md, MCP servers are shared on disk and never touched.
 #
-#   claude-switch save NAME    save the account you're logged into now as NAME
-#   claude-switch add NAME     save current, then log out locally so you can log in to NAME
-#   claude-switch [NAME]       switch to NAME (no NAME = the next saved account)
-#   claude-switch list         show saved accounts (* = current)
-#   claude-switch share-chats  show the same Code chat list on every saved account
+#   claude-switch [NAME]         switch app + terminal to NAME (no NAME = the next saved account)
+#   claude-switch --cli [NAME]   switch only the terminal `claude` login; the app keeps running
+#   claude-switch save NAME      save the account you're logged into now as NAME
+#   claude-switch add NAME       save current, then log out locally so you can log in to NAME
+#   claude-switch list           show saved accounts (* = app, > = terminal)
+#   claude-switch share-chats    show the same Code chat list on every saved account
+#   claude-switch menubar        build the menu-bar app (⌃⌥⌘S) and start it at login; 'menubar remove' undoes
+#   claude-switch update         install the latest release
+#   claude-switch version
 set -euo pipefail
+VERSION=1.1.0
+REPO=samirmehd1yev/claude-switch
 DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
 APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
 CLIJSON="${CLAUDE_SWITCH_CLIJSON:-$HOME/.claude.json}"
@@ -17,9 +23,11 @@ PROC="^/Applications/Claude.app/Contents/MacOS/Claude"
 mkdir -p "$DIR"; chmod 700 "$DIR"
 
 cur() { cat "$DIR/current" 2>/dev/null || true; }
+cur_cli() { cat "$DIR/current-cli" 2>/dev/null || cur; }
 valid() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "name must be letters, digits, - or _" >&2; exit 1; }; }
 notify() { osascript -e "display notification \"$1\" with title \"Claude Switch\"" 2>/dev/null || true; echo "$1"; }
 profiles() { for n in "$DIR"/*/; do [ -d "$n" ] && basename "$n"; done; return 0; }  # glob skips .dot dirs
+next_after() { local all; all=$(profiles); printf '%s\n%s\n' "$all" "$all" | awk -v c="$1" 'f&&$0!=c{print;exit} $0==c{f=1}'; }
 
 quit_app() {
   [ -z "${CLAUDE_SWITCH_APP:-}" ] || return 0
@@ -34,47 +42,59 @@ quit_app() {
 }
 open_app() { [ -n "${CLAUDE_SWITCH_APP:-}" ] || open -a Claude; }
 
-# Snapshot the live login into profile $1 (safe while the app is running).
-save() {
-  local p="$DIR/$1"; mkdir -p "$p"
-  [ -f "$APP/Cookies" ] && sqlite3 "$APP/Cookies" ".backup '$p/Cookies'"
-  python3 - "$APP/config.json" "$CLIJSON" "$p/state.json" <<'PY'
-import json, sys
-cfg, cli, out = sys.argv[1:]
-c = json.load(open(cfg)); d = json.load(open(cli))
-keys = ["oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid"]
-json.dump({"desktop": {k: c[k] for k in keys if k in c}, "oauthAccount": d.get("oauthAccount")}, open(out, "w"))
+# Move one half of a login between the live files and profile state.json.
+#   save-app / load-app: desktop app (token cache keys in config.json)   save-cli / load-cli: oauthAccount in ~/.claude.json
+state() {
+  python3 - "$1" "$DIR/$2/state.json" "$APP/config.json" "$CLIJSON" <<'PY'
+import json, os, sys
+act, st, cfg, cli = sys.argv[1:]
+KEYS = ("oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid")
+s = json.load(open(st)) if os.path.exists(st) else {}
+def write(path, data):
+    tmp = path + ".switch-tmp"; json.dump(data, open(tmp, "w"), indent=2); os.replace(tmp, path)
+if act == "save-app":
+    c = json.load(open(cfg)); s["desktop"] = {k: c[k] for k in KEYS if k in c}; write(st, s)
+elif act == "save-cli":
+    s["oauthAccount"] = json.load(open(cli)).get("oauthAccount"); write(st, s)
+elif act == "load-app":
+    c = json.load(open(cfg))
+    for k in KEYS: c.pop(k, None)
+    c.update(s.get("desktop", {})); write(cfg, c)
+elif act == "load-cli":
+    d = json.load(open(cli))
+    if s.get("oauthAccount"): d["oauthAccount"] = s["oauthAccount"]
+    else: d.pop("oauthAccount", None)
+    write(cli, d)
 PY
-  chmod -R go-rwx "$p"
+}
+
+save_app() {
+  mkdir -p "$DIR/$1"
+  [ -f "$APP/Cookies" ] && sqlite3 "$APP/Cookies" ".backup '$DIR/$1/Cookies'"   # safe while the app runs
+  state save-app "$1"; chmod -R go-rwx "$DIR/$1"
+}
+load_app() {  # app must be closed
+  rm -f "$APP/Cookies-journal"
+  if [ -f "$DIR/$1/Cookies" ]; then cp "$DIR/$1/Cookies" "$APP/Cookies"; else rm -f "$APP/Cookies"; fi
+  state load-app "$1"; echo "$1" > "$DIR/current"
+}
+save_cli() {
+  mkdir -p "$DIR/$1"; state save-cli "$1"; chmod -R go-rwx "$DIR/$1"
   # ponytail: secret is briefly visible to `ps` on this Mac while `security` runs; fine for a single-user laptop
   if s=$(security find-generic-password -s "$KC" -a "$USER" -w 2>/dev/null); then
     security add-generic-password -U -s "$STORE" -a "$1" -w "$s"
   else
     security delete-generic-password -s "$STORE" -a "$1" >/dev/null 2>&1 || true
   fi
-  echo "$1" > "$DIR/current"
 }
-
-# Put profile $1 (or an empty login if $1 has no snapshot) live. App must be closed.
-load() {
-  local p="$DIR/$1"
-  rm -f "$APP/Cookies-journal"
-  if [ -f "$p/Cookies" ]; then cp "$p/Cookies" "$APP/Cookies"; else rm -f "$APP/Cookies"; fi
-  python3 - "$APP/config.json" "$CLIJSON" "$p/state.json" <<'PY'
-import json, os, sys
-cfg, cli, src = sys.argv[1:]
-s = json.load(open(src)) if os.path.exists(src) else {"desktop": {}, "oauthAccount": None}
-for path, apply in ((cfg, lambda c: ([c.pop(k, None) for k in ("oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid")], c.update(s["desktop"]))),
-                    (cli, lambda d: d.update(oauthAccount=s["oauthAccount"]) if s["oauthAccount"] else d.pop("oauthAccount", None))):
-    data = json.load(open(path)); apply(data)
-    tmp = path + ".switch-tmp"; json.dump(data, open(tmp, "w"), indent=2); os.replace(tmp, path)
-PY
+load_cli() {
+  state load-cli "$1"
   if s=$(security find-generic-password -s "$STORE" -a "$1" -w 2>/dev/null); then
     security add-generic-password -U -s "$KC" -a "$USER" -w "$s"
   else
     security delete-generic-password -s "$KC" -a "$USER" >/dev/null 2>&1 || true
   fi
-  echo "$1" > "$DIR/current"
+  echo "$1" > "$DIR/current-cli"
 }
 
 # Desktop Code chats are listed per account in claude-code-sessions/<accountUuid>/. Point every saved
@@ -90,7 +110,7 @@ uuids = set()
 for n in os.listdir(D):
     st = os.path.join(D, n, "state.json")
     if not n.startswith(".") and os.path.exists(st):
-        uuids.add(json.load(open(st))["desktop"].get("lastKnownAccountUuid"))
+        uuids.add(json.load(open(st)).get("desktop", {}).get("lastKnownAccountUuid"))
 uuids.discard(None); uuids.discard(cur)
 os.makedirs(os.path.join(S, cur), exist_ok=True)
 primary = os.path.realpath(os.path.join(S, cur))
@@ -113,6 +133,55 @@ PY
   touch "$DIR/.share-chats"   # keep sharing newly added accounts on future switches
 }
 
+# Build the menu-bar app from the Swift source shipped next to this script and start it at login.
+menubar() {
+  local self src app="$HOME/Applications/Claude Switch.app" agent="$HOME/Library/LaunchAgents/com.github.claude-switch.plist"
+  launchctl bootout "gui/$(id -u)" "$agent" 2>/dev/null || true
+  if [ "${1:-}" = remove ]; then rm -rf "${app:?}" "$agent"; echo "Menu-bar app removed"; return; fi
+  self=$(readlink -f "$0")
+  src="$(dirname "$self")/../share/claude-switch/ClaudeSwitch.swift"          # installed layout (install.sh, Homebrew)
+  [ -f "$src" ] || src="$(dirname "$self")/menubar/ClaudeSwitch.swift"       # running from a git clone
+  [ -f "$src" ] || { echo "Can't find ClaudeSwitch.swift next to $self"; exit 1; }
+  command -v swiftc >/dev/null || { echo "Needs the Swift compiler: run  xcode-select --install"; exit 1; }
+  rm -rf "${app:?}"; mkdir -p "$app/Contents/MacOS" "$(dirname "$agent")"
+  swiftc -O "$src" -o "$app/Contents/MacOS/ClaudeSwitch"
+  cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.github.claude-switch</string>
+  <key>CFBundleName</key><string>Claude Switch</string>
+  <key>CFBundleExecutable</key><string>ClaudeSwitch</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+  codesign --force -s - "$app" 2>/dev/null
+  cat > "$agent" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.github.claude-switch</string>
+  <key>ProgramArguments</key><array><string>$app/Contents/MacOS/ClaudeSwitch</string><string>$self</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+  launchctl bootstrap "gui/$(id -u)" "$agent"
+  echo "Menu-bar app running: look for ✳︎ in the menu bar; ⌃⌥⌘S switches accounts."
+}
+
+update() {
+  case "$(readlink -f "$0")" in */Cellar/*) exec brew upgrade claude-switch ;; esac
+  local latest t
+  latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest"); latest=${latest##*/v}
+  [ "$latest" = "$VERSION" ] && { echo "Already up to date ($VERSION)"; return; }
+  t=$(mktemp -d)
+  curl -fsSL "https://github.com/$REPO/archive/refs/tags/v$latest.tar.gz" | tar -xz -C "$t" --strip-components 1
+  "$t/install.sh"; rm -rf "${t:?}"
+  echo "Updated $VERSION → $latest"
+}
+
 # Quitting Claude kills anything started from its terminal panel, so run detached.
 detach() {
   if [ -z "${CLAUDE_SWITCH_DETACHED:-}" ] && [ -z "${CLAUDE_SWITCH_APP:-}" ]; then
@@ -129,26 +198,39 @@ lock() {
   trap 'rmdir "$DIR/.lock" 2>/dev/null || true' EXIT
 }
 
+target() {  # $1 = requested name (may be empty), $2 = current; prints a valid saved profile
+  local t="${1:-$(next_after "$2")}"
+  valid "$t"; [ -d "$DIR/$t" ] || { echo "No saved account '$t'. Saved: $(profiles | xargs)" >&2; exit 1; }
+  echo "$t"
+}
+
 case "${1:-}" in
-  save) valid "${2:?usage: claude-switch save NAME}"; save "$2"; echo "Saved current login as '$2'" ;;
-  list) c=$(cur); profiles | while read -r n; do [ "$n" = "$c" ] && echo "* $n" || echo "  $n"; done ;;
+  save) valid "${2:?usage: claude-switch save NAME}"; save_app "$2"; save_cli "$2"
+        echo "$2" > "$DIR/current"; echo "$2" > "$DIR/current-cli"; echo "Saved current login as '$2'" ;;
+  list) a=$(cur); c=$(cur_cli)
+        profiles | while read -r n; do printf '%s%s %s\n' "$([ "$n" = "$a" ] && echo '*' || echo ' ')" "$([ "$n" = "$c" ] && echo '>' || echo ' ')" "$n"; done
+        echo "(* = app, > = terminal)" ;;
   share-chats) share_chats ;;
+  menubar) menubar "${2:-}" ;;
+  update) update ;;
+  version|--version|-v) echo "claude-switch $VERSION" ;;
+  -h|--help|help) sed -n '2,14p' "$0" ;;
+  --cli)
+    c=$(cur_cli); [ -n "$c" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
+    t=$(target "${2:-}" "$c"); [ "$t" = "$c" ] && { echo "Terminal already on '$t'"; exit 0; }
+    lock; save_cli "$c"; load_cli "$t"
+    notify "Terminal claude now uses '$t' (restart running claude sessions)" ;;
   add)
     valid "${2:?usage: claude-switch add NAME}"; [ -n "$(cur)" ] || { echo "Run 'claude-switch save NAME' for this account first"; exit 1; }
     detach "$@"; lock
-    save "$(cur)"; quit_app; mkdir -p "$DIR/$2"; load "$2"; open_app
+    save_app "$(cur)"; save_cli "$(cur_cli)"; quit_app; mkdir -p "$DIR/$2"; load_app "$2"; load_cli "$2"; open_app
     notify "Log in with the '$2' account in Claude (and run /login in terminal claude)" ;;
-  -h|--help|help) sed -n '2,10p' "$0" ;;
   *)
-    c=$(cur); [ -n "$c" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
-    t="${1:-}"
-    if [ -z "$t" ]; then  # next profile after current, wrapping around
-      all=$(profiles); t=$(printf '%s\n%s\n' "$all" "$all" | awk -v c="$c" 'f&&$0!=c{print;exit} $0==c{f=1}')
-    fi
-    valid "$t"; [ -d "$DIR/$t" ] || { echo "No saved account '$t'. Saved: $(profiles | xargs)"; exit 1; }
-    [ "$t" = "$c" ] && { echo "Already on '$t'"; exit 0; }
+    a=$(cur); [ -n "$a" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
+    t=$(target "${1:-}" "$a"); c=$(cur_cli)
+    [ "$t" = "$a" ] && [ "$t" = "$c" ] && { echo "Already on '$t'"; exit 0; }
     detach "$t"; lock
-    save "$c"; quit_app; load "$t"
+    save_app "$a"; save_cli "$c"; quit_app; load_app "$t"; load_cli "$t"
     [ -f "$DIR/.share-chats" ] && { share_chats || true; }
     open_app
     notify "Now using '$t'" ;;

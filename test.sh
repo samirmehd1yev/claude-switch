@@ -24,8 +24,17 @@ login b
 $CS >/dev/null;        check "a/cli-a/1" "toggle back to a"
 $CS >/dev/null;        check "b/cli-b/1" "toggle to b"
 $CS a >/dev/null;      check "a/cli-a/1" "switch by name"
-[ "$($CS list | tr -d ' ')" = "*a
+[ "$($CS list | head -2 | tr -d ' ')" = "*>a
 b" ] && echo "ok   list" || { echo "FAIL list"; exit 1; }
+
+email() { python3 -c "import json;print(json.load(open('$T/cli.json'))['oauthAccount']['emailAddress'])"; }
+$CS --cli b >/dev/null; check "a/cli-b/1" "--cli changes only the terminal login"
+[ "$(email)" = "b@x" ] && echo "ok   --cli swaps the terminal account label" || { echo "FAIL --cli label"; exit 1; }
+[ "$($CS list | head -2 | tr -d ' ')" = "*a
+>b" ] && echo "ok   list shows app and terminal apart" || { echo "FAIL split list"; exit 1; }
+$CS b >/dev/null;      check "b/cli-b/1" "full switch after --cli lines both up"
+$CS a >/dev/null;      check "a/cli-a/1" "and back, nothing crossed over"
+[ "$(email)" = "a@x" ] && echo "ok   terminal account label follows" || { echo "FAIL label after switch"; exit 1; }
 
 $CS share-chats >/dev/null
 S=$T/app/claude-code-sessions
