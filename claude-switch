@@ -12,7 +12,7 @@
 #   claude-switch update         install the latest release
 #   claude-switch version
 set -euo pipefail
-VERSION=1.1.0
+VERSION=1.1.1
 REPO=samirmehd1yev/claude-switch
 DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
 APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
@@ -143,6 +143,8 @@ menubar() {
   [ -f "$src" ] || src="$(dirname "$self")/menubar/ClaudeSwitch.swift"       # running from a git clone
   [ -f "$src" ] || { echo "Can't find ClaudeSwitch.swift next to $self"; exit 1; }
   command -v swiftc >/dev/null || { echo "Needs the Swift compiler: run  xcode-select --install"; exit 1; }
+  # The login item calls the stable PATH entry, not a versioned Homebrew Cellar path that upgrades delete.
+  local cmd; cmd=$(command -v claude-switch 2>/dev/null || true); [ -n "$cmd" ] || cmd=$self
   rm -rf "${app:?}"; mkdir -p "$app/Contents/MacOS" "$(dirname "$agent")"
   swiftc -O "$src" -o "$app/Contents/MacOS/ClaudeSwitch"
   cat > "$app/Contents/Info.plist" <<PLIST
@@ -163,7 +165,7 @@ PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.github.claude-switch</string>
-  <key>ProgramArguments</key><array><string>$app/Contents/MacOS/ClaudeSwitch</string><string>$self</string></array>
+  <key>ProgramArguments</key><array><string>$app/Contents/MacOS/ClaudeSwitch</string><string>$cmd</string></array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 PLIST
@@ -172,7 +174,9 @@ PLIST
 }
 
 update() {
-  case "$(readlink -f "$0")" in */Cellar/*) exec brew upgrade claude-switch ;; esac
+  case "$(readlink -f "$0")" in
+    */Cellar/*) brew upgrade claude-switch || true; exec "$(command -v claude-switch)" menubar ;;  # rebuild app from new source
+  esac
   local latest t
   latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest"); latest=${latest##*/v}
   [ "$latest" = "$VERSION" ] && { echo "Already up to date ($VERSION)"; return; }
