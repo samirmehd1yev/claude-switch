@@ -46,17 +46,25 @@ func output(_ args: [String]) -> Data {
 struct Usage: Decodable {
     let name: String
     let five_hour: Int?
+    let five_resets: Double?  // epoch seconds (live readings only)
     let week: Int?
-    let as_of: Double?
+    let week_resets: Double?
+    let as_of: Double?        // epoch milliseconds
+    let source: String?       // "live" (Anthropic) or "app" (desktop app history)
     var short: String { "\(pct(five_hour))·\(pct(week))" }
     var long: String {
         guard let t = as_of else { return "no usage seen yet" }
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(Date(timeIntervalSince1970: t / 1000)) ? "HH:mm" : "EEE HH:mm"
-        return "5-hour \(pct(five_hour)) · week \(pct(week)) · \(f.string(from: Date(timeIntervalSince1970: t / 1000)))"
+        var s = "5-hour \(pct(five_hour))" + (five_resets.map { " → \(clock($0))" } ?? "")
+        s += " · week \(pct(week))" + (week_resets.map { " → \(clock($0))" } ?? "")
+        return s + (source == "live" ? " · live \(clock(t / 1000))" : " · as of \(clock(t / 1000))")
     }
 }
 func pct(_ v: Int?) -> String { v.map { "\($0)%" } ?? "—" }
+func clock(_ epoch: Double) -> String {
+    let d = Date(timeIntervalSince1970: epoch), f = DateFormatter()
+    f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "EEE HH:mm"
+    return f.string(from: d)
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

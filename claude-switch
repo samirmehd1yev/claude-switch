@@ -13,7 +13,7 @@
 #   claude-switch update         install the latest release
 #   claude-switch version
 set -euo pipefail
-VERSION=1.2.0
+VERSION=1.3.0
 REPO=samirmehd1yev/claude-switch
 DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
 APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
@@ -111,21 +111,27 @@ PY
 save_cli() { mkdir -p "$DIR/$1"; state save-cli "$1"; chmod -R go-rwx "$DIR/$1"; keychain save "$1"; }
 load_cli() { state load-cli "$1"; keychain load "$1"; echo "$1" > "$DIR/current-cli"; }
 
-# Usage: the desktop app writes 5-hour (fh) and weekly (sd) usage % samples to plan-usage-history.json,
-# tagged only by organization, so accounts in one org get mixed. We record when each account became
-# active and attribute samples by time; when an account is switched away from, its last sample is kept.
+# Usage comes from two places, newest wins:
+#  1. Live: Anthropic's usage service (/api/oauth/usage), called with an account's terminal `claude` token
+#     while that token is still valid. Never refreshes tokens (terminal claude does that itself), asks at
+#     most every 5 minutes per account, and backs off when rate-limited. Gives reset times.
+#  2. App history: the desktop app writes 5-hour (fh) and weekly (sd) % samples to plan-usage-history.json,
+#     every few hours, tagged only by organization. We record when each account became active and
+#     attribute samples by time; when an account is switched away from, its last sample is kept.
 mark_active() { python3 -c 'import time; print(int(time.time() * 1000))' > "$DIR/$1/active-since"; }
-usage() {  # usage MODE [NAME]: MODE = text | json | notify | snapshot (keep NAME's latest sample)
-  python3 - "$DIR" "$APP/plan-usage-history.json" "$(cur)" "$1" "${2:-}" <<'PY'
-import json, os, subprocess, sys, time
-D, hist, cur, mode, only = sys.argv[1:]
+usage() {  # usage MODE [NAME]: MODE = text | json | notify | snapshot (keep NAME's latest app sample)
+  python3 - "$DIR" "$APP/plan-usage-history.json" "$(cur)" "$(cur_cli)" "$KC" "$STORE" "$VERSION" "$1" "${2:-}" <<'PY'
+import datetime, json, os, subprocess, sys, time, urllib.error, urllib.request
+D, hist, cur, cur_cli, live_svc, store_svc, version, mode, only = sys.argv[1:]
+URL = os.environ.get("CLAUDE_SWITCH_USAGE_URL", "https://api.anthropic.com/api/oauth/usage")
 now = time.time() * 1000
 try: samples = json.load(open(hist)).get("samples", [])
 except (OSError, ValueError): samples = []
+def path(n, f): return os.path.join(D, n, f)
 def read(n, f):
-    try: return open(os.path.join(D, n, f)).read()
+    try: return open(path(n, f)).read()
     except OSError: return None
-def latest(n):  # newest sample taken while n was the app's account
+def latest(n):  # newest app sample taken while n was the app's account
     since = read(n, "active-since")
     if since is None and n == cur:  # set up before 1.2.0: the last switch wrote `current`
         try: since = os.path.getmtime(os.path.join(D, "current")) * 1000
@@ -138,26 +144,74 @@ def kept(n):
     return json.loads(k) if k else None
 if mode == "snapshot":
     s = latest(only)
-    if s: open(os.path.join(D, only, "usage.json"), "w").write(json.dumps(s))
+    if s: open(path(only, "usage.json"), "w").write(json.dumps(s))
     sys.exit()
+
+def token(n):  # the account's terminal claude token, if it has one that hasn't expired
+    svc, acct = (live_svc, os.environ["USER"]) if n == cur_cli else (store_svc, n)
+    r = subprocess.run(["security", "find-generic-password", "-s", svc, "-a", acct, "-w"], capture_output=True, text=True)
+    try: o = json.loads(r.stdout).get("claudeAiOauth") or {} if r.returncode == 0 else {}
+    except ValueError: o = {}
+    return o.get("accessToken") if o.get("accessToken") and o.get("expiresAt", 0) > now + 60e3 else None
+def epoch(v):  # resets_at may be ISO text or epoch seconds
+    if v is None: return None
+    if isinstance(v, (int, float)): return float(v)
+    try: return datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError: return None
+def window(w):
+    if not isinstance(w, dict) or w.get("utilization") is None: return None, None
+    return round(float(w["utilization"])), epoch(w.get("resets_at"))
+def live(n):  # cached live reading; refreshed at most every 5 minutes, paused after a rate limit
+    try: c = json.loads(read(n, "live.json") or "{}")
+    except ValueError: c = {}
+    if now - c.get("fetched", 0) < 300e3 or now < c.get("backoff_until", 0): return c
+    tok = token(n)
+    if not tok: return c
+    req = urllib.request.Request(URL, headers={"Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20",
+                                               "User-Agent": f"claude-switch/{version}"})
+    try:
+        d = json.load(urllib.request.urlopen(req, timeout=10))
+        (fh, fr), (wk, wr) = window(d.get("five_hour")), window(d.get("seven_day"))
+        c = {"fetched": now, "five_hour": fh, "five_resets": fr, "week": wk, "week_resets": wr}
+    except urllib.error.HTTPError as e:
+        wait = 600e3 if e.code == 429 else 1800e3      # rate-limited: 10 min; anything else: 30 min
+        try: wait = max(wait, float(e.headers.get("retry-after", 0)) * 1000)
+        except ValueError: pass
+        c["backoff_until"] = now + wait; c["error"] = e.code
+    except (OSError, ValueError):
+        c["backoff_until"] = now + 300e3
+    open(path(n, "live.json"), "w").write(json.dumps(c)); os.chmod(path(n, "live.json"), 0o600)
+    return c
+
 rows = []
 for n in sorted(x for x in os.listdir(D) if not x.startswith(".") and os.path.isdir(os.path.join(D, x))):
     s = (latest(n) if n == cur else None) or kept(n)
-    fh = wk = t = None
-    if s:
-        t, u = s["t"], s.get("u", {})
+    L = live(n)
+    if L.get("fetched") and (not s or L["fetched"] >= s["t"]):   # live reading is newer
+        t, src = L["fetched"], "live"
+        fh, fr, wk, wr = L.get("five_hour"), L.get("five_resets"), L.get("week"), L.get("week_resets")
+        if fh is not None and fr and fr * 1000 < now: fh, fr = 0, None   # that window has reset since
+        if wk is not None and wr and wr * 1000 < now: wk, wr = 0, None
+    elif s:
+        t, src, u, fr, wr = s["t"], "app", s.get("u", {}), None, None
         fh, wk = u.get("fh"), u.get("sd")
         if fh is not None and now - t > 5 * 3600e3: fh = 0      # the 5-hour window has rolled over since
         if wk is not None and now - t > 7 * 86400e3: wk = 0     # so has the weekly one
-    rows.append({"name": n, "current": n == cur, "five_hour": fh, "week": wk, "as_of": t})
+    else:
+        t = src = fh = fr = wk = wr = None
+    rows.append({"name": n, "current": n == cur, "five_hour": fh, "five_resets": fr, "week": wk, "week_resets": wr,
+                 "as_of": t, "source": src})
 if mode == "json":
     print(json.dumps(rows))
 elif mode == "text":
     pct = lambda v: "  —" if v is None else f"{v:3d}%"
+    at = lambda e, f: time.strftime(f, time.localtime(e))
     for r in rows:
-        when = time.strftime("%a %H:%M", time.localtime(r["as_of"] / 1000)) if r["as_of"] else "no data yet"
-        print(f"{'*' if r['current'] else ' '} {r['name']:<12} 5-hour {pct(r['five_hour'])}   week {pct(r['week'])}   ({when})")
-    print("(* = app account; the desktop app refreshes usage every few minutes while it runs)")
+        when = f"{r['source']} {at(r['as_of'] / 1000, '%a %H:%M')}" if r["as_of"] else "no data yet"
+        fr = f" (resets {at(r['five_resets'], '%H:%M')})" if r["five_resets"] else ""
+        wr = f" (resets {at(r['week_resets'], '%a %H:%M')})" if r["week_resets"] else ""
+        print(f"{'*' if r['current'] else ' '} {r['name']:<12} 5-hour {pct(r['five_hour'])}{fr}   week {pct(r['week'])}{wr}   [{when}]")
+    print("(* = app account; live = from Anthropic via the account's terminal claude login, app = the desktop app's history)")
 elif mode == "notify":  # warn once an hour while the app's account is at >= 90% of its 5-hour limit
     me = next((r for r in rows if r["current"]), None)
     if not me or (me["five_hour"] or 0) < 90: sys.exit()

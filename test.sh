@@ -70,6 +70,48 @@ PY
 [ "$(u a)" = "0 60" ] && echo "ok   5-hour usage shows 0 once its window has passed" || fail "rollover: $(u a)"
 $CS a >/dev/null
 
+# Live usage from a fake usage service: records each request's token, answers with $T/resp (status + body).
+cat > "$T/srv.py" <<'PY'
+import http.server, sys
+T = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(f"{T}/hits", "a").write(self.headers.get("Authorization", "") + "\n")
+        code, body = open(f"{T}/resp").read().split("\n", 1)
+        self.send_response(int(code)); self.end_headers(); self.wfile.write(body.encode())
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H); open(f"{T}/port", "w").write(str(s.server_port)); s.serve_forever()
+PY
+python3 "$T/srv.py" "$T" & SRV=$!; disown; trap 'kill $SRV 2>/dev/null; rm -rf "$T"; security delete-generic-password -s "$KC" -a "$USER" >/dev/null 2>&1 || true
+  for a in a b c; do security delete-generic-password -s "$STORE" -a $a >/dev/null 2>&1 || true; done' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/port" ] && break; sleep 0.2; done
+export CLAUDE_SWITCH_USAGE_URL="http://127.0.0.1:$(cat "$T/port")/"
+resets=$(python3 -c "import datetime as d;n=d.datetime.now(d.timezone.utc);print((n+d.timedelta(hours=2)).isoformat()+'|'+(n+d.timedelta(days=3)).isoformat())")
+printf '200\n{"five_hour":{"utilization":17.4,"resets_at":"%s"},"seven_day":{"utilization":83.0,"resets_at":"%s"},"seven_day_opus":null}' "${resets%|*}" "${resets#*|}" > "$T/resp"
+far=$(python3 -c "import time;print(int(time.time()*1000+8*3600e3))")
+kcput "{\"claudeAiOauth\":{\"t\":\"cli-a\",\"accessToken\":\"tok-live\",\"expiresAt\":$far},\"mcpOAuth\":{\"m\":\"x\"}}"
+hits() { wc -l < "$T/hits" 2>/dev/null | tr -d ' ' || echo 0; }
+src() { $CS usage --json | python3 -c "import json,sys;r={x['name']:x for x in json.load(sys.stdin)};x=r['$1'];print(x['source'],x['five_resets'] is not None,x['week_resets'] is not None)"; }
+[ "$(u a)" = "17 83" ] && [ "$(src a)" = "live True True" ] && echo "ok   live usage read with reset times" || fail "live: $(u a) $(src a)"
+[ "$(head -1 "$T/hits")" = "Bearer tok-live" ] && echo "ok   asks with the terminal account's own token" || fail "auth header"
+$CS usage >/dev/null; $CS usage --notify >/dev/null
+[ "$(hits)" = 1 ] && echo "ok   asks at most once per 5 minutes" || fail "cache: $(hits) requests"
+[ "$(u b)" = "95 20" ] && echo "ok   accounts without a token keep their app reading" || fail "b fallback: $(u b)"
+python3 - "$T/profiles/a/live.json" <<'PY'
+import json, sys; p = sys.argv[1]; c = json.load(open(p)); c["fetched"] -= 600e3; json.dump(c, open(p, "w"))
+PY
+printf '429\n{"error":"rate_limited"}' > "$T/resp"
+[ "$(u a)" = "17 83" ] && [ "$(hits)" = 2 ] && echo "ok   rate-limited: keeps the last reading" || fail "429: $(u a) hits $(hits)"
+u a >/dev/null; [ "$(hits)" = 2 ] && echo "ok   rate-limited: backs off instead of retrying" || fail "backoff: $(hits)"
+python3 - "$T/profiles/a/live.json" <<'PY'
+import json, sys, time; p = sys.argv[1]; c = json.load(open(p)); c["five_resets"] = time.time() - 60; json.dump(c, open(p, "w"))
+PY
+[ "$(u a)" = "0 83" ] && echo "ok   live 5-hour shows 0 after its reset time" || fail "live reset: $(u a)"
+rm -f "$T/profiles/a/live.json"; past=$(python3 -c "import time;print(int(time.time()*1000-60e3))")
+kcput "{\"claudeAiOauth\":{\"t\":\"cli-a\",\"accessToken\":\"tok-old\",\"expiresAt\":$past}}"
+u a >/dev/null; [ "$(hits)" = 2 ] && echo "ok   expired token: no request, no refresh" || fail "expired token was used"
+kcput "{\"claudeAiOauth\":{\"t\":\"cli-a\"},\"mcpOAuth\":{\"m\":\"x\"}}"
+
 $CS share-chats >/dev/null
 S=$T/app/claude-code-sessions
 [ -L "$S/uuid-b" ] && [ -f "$S/uuid-b/org/chat-a.json" ] && [ -f "$S/uuid-a/org/chat-b.json" ] \

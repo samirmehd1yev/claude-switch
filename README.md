@@ -67,13 +67,16 @@ Restart any running terminal `claude` sessions afterwards so they pick up the ne
 
 ```
 $ claude-switch usage
-* main         5-hour   3%   week  81%   (Wed 14:31)
-  work         5-hour  28%   week  71%   (Wed 14:18)
+* main         5-hour  17% (resets 19:00)   week  83% (resets Sat 21:00)   [live Wed 15:58]
+  work         5-hour  28%   week  71%   [app Wed 14:18]
 ```
 
-The numbers come from `plan-usage-history.json`, which the desktop app writes while it runs. Reading it makes no network requests and touches no tokens. That file only tags samples by organization, so two accounts in the same organization get mixed together. `claude-switch` records when each account becomes active and assigns samples by time. When you switch away from an account, its last reading is kept. A 5-hour reading older than 5 hours shows as 0%, because that window has reset since.
+Usage comes from two sources, and the newer reading wins:
 
-The numbers are as fresh as the app's last check (the time is shown next to them). An account you haven't used since installing 1.2.0 shows `—` until its first switch.
+- **Live (`live`):** Anthropic's usage service, the one behind Claude Code's `/usage`, asked with the account's own terminal `claude` login. It's exact and includes reset times. It only works for accounts that are logged in to terminal `claude` (run `/login` once per account) and whose login token hasn't expired yet. `claude-switch` never refreshes tokens; terminal `claude` does that itself whenever you use it. It asks at most every 5 minutes per account, and if the service rate-limits it, it keeps the last reading and waits.
+- **App history (`app`):** `plan-usage-history.json`, which the desktop app writes every few hours. No network requests and no tokens. That file only tags samples by organization, so `claude-switch` records when each account becomes active and assigns samples by time. When you switch away from an account, its last reading is kept.
+
+Either way, a reading whose 5-hour window has since reset shows 0%.
 
 ## How it works
 
