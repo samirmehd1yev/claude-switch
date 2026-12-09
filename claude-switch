@@ -1,0 +1,155 @@
+#!/bin/bash
+# claude-switch — swap the Claude desktop app + `claude` CLI login between saved accounts.
+# Settings, skills, plugins, hooks, CLAUDE.md, MCP servers are shared on disk and never touched.
+#
+#   claude-switch save NAME    save the account you're logged into now as NAME
+#   claude-switch add NAME     save current, then log out locally so you can log in to NAME
+#   claude-switch [NAME]       switch to NAME (no NAME = the next saved account)
+#   claude-switch list         show saved accounts (* = current)
+#   claude-switch share-chats  show the same Code chat list on every saved account
+set -euo pipefail
+DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
+APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
+CLIJSON="${CLAUDE_SWITCH_CLIJSON:-$HOME/.claude.json}"
+KC="${CLAUDE_SWITCH_KC:-Claude Code-credentials}"
+STORE="${CLAUDE_SWITCH_STORE:-claude-switch}"
+PROC="^/Applications/Claude.app/Contents/MacOS/Claude"
+mkdir -p "$DIR"; chmod 700 "$DIR"
+
+cur() { cat "$DIR/current" 2>/dev/null || true; }
+valid() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "name must be letters, digits, - or _" >&2; exit 1; }; }
+notify() { osascript -e "display notification \"$1\" with title \"Claude Switch\"" 2>/dev/null || true; echo "$1"; }
+profiles() { for n in "$DIR"/*/; do [ -d "$n" ] && basename "$n"; done; return 0; }  # glob skips .dot dirs
+
+quit_app() {
+  [ -z "${CLAUDE_SWITCH_APP:-}" ] || return 0
+  # Polite quit first; the app can veto it (e.g. "sessions still running?"), so escalate.
+  osascript -e 'tell application "Claude" to quit' >/dev/null 2>&1 &
+  for _ in {1..8}; do pgrep -f "$PROC" >/dev/null || return 0; sleep 1; done
+  pkill -TERM -f "$PROC" || true
+  for _ in {1..10}; do pgrep -f "$PROC" >/dev/null || return 0; sleep 1; done
+  pkill -KILL -f "$PROC" || true   # ponytail: last resort; Chromium storage is journaled, so this is safe in practice
+  for _ in {1..5}; do pgrep -f "$PROC" >/dev/null || return 0; sleep 1; done
+  notify "Claude did not quit, nothing changed"; exit 1
+}
+open_app() { [ -n "${CLAUDE_SWITCH_APP:-}" ] || open -a Claude; }
+
+# Snapshot the live login into profile $1 (safe while the app is running).
+save() {
+  local p="$DIR/$1"; mkdir -p "$p"
+  [ -f "$APP/Cookies" ] && sqlite3 "$APP/Cookies" ".backup '$p/Cookies'"
+  python3 - "$APP/config.json" "$CLIJSON" "$p/state.json" <<'PY'
+import json, sys
+cfg, cli, out = sys.argv[1:]
+c = json.load(open(cfg)); d = json.load(open(cli))
+keys = ["oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid"]
+json.dump({"desktop": {k: c[k] for k in keys if k in c}, "oauthAccount": d.get("oauthAccount")}, open(out, "w"))
+PY
+  chmod -R go-rwx "$p"
+  # ponytail: secret is briefly visible to `ps` on this Mac while `security` runs; fine for a single-user laptop
+  if s=$(security find-generic-password -s "$KC" -a "$USER" -w 2>/dev/null); then
+    security add-generic-password -U -s "$STORE" -a "$1" -w "$s"
+  else
+    security delete-generic-password -s "$STORE" -a "$1" >/dev/null 2>&1 || true
+  fi
+  echo "$1" > "$DIR/current"
+}
+
+# Put profile $1 (or an empty login if $1 has no snapshot) live. App must be closed.
+load() {
+  local p="$DIR/$1"
+  rm -f "$APP/Cookies-journal"
+  if [ -f "$p/Cookies" ]; then cp "$p/Cookies" "$APP/Cookies"; else rm -f "$APP/Cookies"; fi
+  python3 - "$APP/config.json" "$CLIJSON" "$p/state.json" <<'PY'
+import json, os, sys
+cfg, cli, src = sys.argv[1:]
+s = json.load(open(src)) if os.path.exists(src) else {"desktop": {}, "oauthAccount": None}
+for path, apply in ((cfg, lambda c: ([c.pop(k, None) for k in ("oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid")], c.update(s["desktop"]))),
+                    (cli, lambda d: d.update(oauthAccount=s["oauthAccount"]) if s["oauthAccount"] else d.pop("oauthAccount", None))):
+    data = json.load(open(path)); apply(data)
+    tmp = path + ".switch-tmp"; json.dump(data, open(tmp, "w"), indent=2); os.replace(tmp, path)
+PY
+  if s=$(security find-generic-password -s "$STORE" -a "$1" -w 2>/dev/null); then
+    security add-generic-password -U -s "$KC" -a "$USER" -w "$s"
+  else
+    security delete-generic-password -s "$KC" -a "$USER" >/dev/null 2>&1 || true
+  fi
+  echo "$1" > "$DIR/current"
+}
+
+# Desktop Code chats are listed per account in claude-code-sessions/<accountUuid>/. Point every saved
+# account at the current account's folder (merging their chats in first) so all accounts see one list.
+# The transcripts themselves live in ~/.claude/projects and are already shared.
+share_chats() {
+  python3 - "$APP/claude-code-sessions" "$APP/config.json" "$DIR" <<'PY'
+import json, os, shutil, sys, time
+S, cfg, D = sys.argv[1:]
+cur = json.load(open(cfg)).get("lastKnownAccountUuid")
+if not cur: sys.exit("Not logged in to the Claude app; nothing to share")
+uuids = set()
+for n in os.listdir(D):
+    st = os.path.join(D, n, "state.json")
+    if not n.startswith(".") and os.path.exists(st):
+        uuids.add(json.load(open(st))["desktop"].get("lastKnownAccountUuid"))
+uuids.discard(None); uuids.discard(cur)
+os.makedirs(os.path.join(S, cur), exist_ok=True)
+primary = os.path.realpath(os.path.join(S, cur))
+for u in sorted(uuids):
+    d = os.path.join(S, u)
+    if os.path.realpath(d) == primary: continue          # already shared
+    if os.path.islink(d): os.remove(d)                    # stale link pointing elsewhere
+    elif os.path.isdir(d):                                # merge chats the primary doesn't have, then back up
+        for root, dirs, files in os.walk(d):
+            dst = os.path.join(primary, os.path.relpath(root, d))
+            os.makedirs(dst, exist_ok=True)
+            for f in files:
+                src, tgt = os.path.join(root, f), os.path.join(dst, f)
+                if not os.path.islink(src) and not os.path.exists(tgt): shutil.copy2(src, tgt)
+        bak = os.path.join(D, ".backups"); os.makedirs(bak, exist_ok=True)
+        shutil.move(d, os.path.join(bak, f"sessions-{u}-{int(time.time())}"))
+    os.symlink(primary, d)
+    print(f"shared chats with account {u[:8]}")
+PY
+  touch "$DIR/.share-chats"   # keep sharing newly added accounts on future switches
+}
+
+# Quitting Claude kills anything started from its terminal panel, so run detached.
+detach() {
+  if [ -z "${CLAUDE_SWITCH_DETACHED:-}" ] && [ -z "${CLAUDE_SWITCH_APP:-}" ]; then
+    CLAUDE_SWITCH_DETACHED=1 nohup python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+      "$0" "$@" >"$DIR/last.log" 2>&1 &
+    echo "Switching in the background; Claude will restart. Log: $DIR/last.log"; exit 0
+  fi
+}
+
+# One switch at a time (a double hotkey press must not run two swaps).
+lock() {
+  find "$DIR/.lock" -maxdepth 0 -mmin +2 -exec rmdir {} \; 2>/dev/null || true   # stale lock from a crash
+  mkdir "$DIR/.lock" 2>/dev/null || { notify "A switch is already running"; exit 0; }
+  trap 'rmdir "$DIR/.lock" 2>/dev/null || true' EXIT
+}
+
+case "${1:-}" in
+  save) valid "${2:?usage: claude-switch save NAME}"; save "$2"; echo "Saved current login as '$2'" ;;
+  list) c=$(cur); profiles | while read -r n; do [ "$n" = "$c" ] && echo "* $n" || echo "  $n"; done ;;
+  share-chats) share_chats ;;
+  add)
+    valid "${2:?usage: claude-switch add NAME}"; [ -n "$(cur)" ] || { echo "Run 'claude-switch save NAME' for this account first"; exit 1; }
+    detach "$@"; lock
+    save "$(cur)"; quit_app; mkdir -p "$DIR/$2"; load "$2"; open_app
+    notify "Log in with the '$2' account in Claude (and run /login in terminal claude)" ;;
+  -h|--help|help) sed -n '2,10p' "$0" ;;
+  *)
+    c=$(cur); [ -n "$c" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
+    t="${1:-}"
+    if [ -z "$t" ]; then  # next profile after current, wrapping around
+      all=$(profiles); t=$(printf '%s\n%s\n' "$all" "$all" | awk -v c="$c" 'f&&$0!=c{print;exit} $0==c{f=1}')
+    fi
+    valid "$t"; [ -d "$DIR/$t" ] || { echo "No saved account '$t'. Saved: $(profiles | xargs)"; exit 1; }
+    [ "$t" = "$c" ] && { echo "Already on '$t'"; exit 0; }
+    detach "$t"; lock
+    save "$c"; quit_app; load "$t"
+    [ -f "$DIR/.share-chats" ] && { share_chats || true; }
+    open_app
+    notify "Now using '$t'" ;;
+esac
