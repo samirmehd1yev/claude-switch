@@ -30,9 +30,38 @@ func runSwitch(_ args: [String]) {
     try? p.run()
 }
 
+/// Runs the script and returns its stdout (used for `usage --json`).
+func output(_ args: [String]) -> Data {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: cli)
+    p.arguments = args
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return Data() }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return data
+}
+
+struct Usage: Decodable {
+    let name: String
+    let five_hour: Int?
+    let week: Int?
+    let as_of: Double?
+    var short: String { "\(pct(five_hour))·\(pct(week))" }
+    var long: String {
+        guard let t = as_of else { return "no usage seen yet" }
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDateInToday(Date(timeIntervalSince1970: t / 1000)) ? "HH:mm" : "EEE HH:mm"
+        return "5-hour \(pct(five_hour)) · week \(pct(week)) · \(f.string(from: Date(timeIntervalSince1970: t / 1000)))"
+    }
+}
+func pct(_ v: Int?) -> String { v.map { "\($0)%" } ?? "—" }
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var hotKey: EventHotKeyRef?
+    var usage: [String: Usage] = [:]
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let menu = NSMenu()
@@ -40,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         refresh()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
+        pollUsage()
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.pollUsage() }
 
         // Global hotkey ⌃⌥⌘S → switch to the next account. Carbon hotkeys need no Accessibility permission.
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -51,8 +82,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refresh() {
         let a = appAccount(), c = cliAccount()
         var title = "✳︎ " + (a.isEmpty ? "—" : a)
-        if c != a { title += " · ⌨ " + (c.isEmpty ? "—" : c) }  // terminal is on a different account
+        if let u = usage[a], u.as_of != nil { title += " " + u.short }  // 5-hour·week usage
+        if c != a { title += " · ⌨ " + (c.isEmpty ? "—" : c) }       // terminal is on a different account
         item.button?.title = title
+    }
+
+    /// Every minute: read per-account usage and let the script warn (once an hour) near the 5-hour limit.
+    func pollUsage() {
+        DispatchQueue.global(qos: .utility).async {
+            let rows = (try? JSONDecoder().decode([Usage].self, from: output(["usage", "--json"]))) ?? []
+            _ = output(["usage", "--notify"])
+            DispatchQueue.main.async {
+                self.usage = Dictionary(rows.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+                self.refresh()
+            }
+        }
     }
 
     func header(_ text: String) -> NSMenuItem {
@@ -68,7 +112,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for p in all {
             let mi = NSMenuItem(title: p, action: #selector(pick(_:)), keyEquivalent: "")
             mi.target = self
+            mi.representedObject = p
             mi.state = (p == a && p == c) ? .on : (p == a ? .mixed : .off)
+            let detail = usage[p]?.long ?? "no usage seen yet"
+            let text = NSMutableAttributedString(string: p + "   ")
+            text.append(NSAttributedString(string: detail, attributes: [
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+            ]))
+            mi.attributedTitle = text
             menu.addItem(mi)
         }
         menu.addItem(.separator())
@@ -86,7 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Quit Claude Switch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    @objc func pick(_ sender: NSMenuItem) { if sender.state != .on { runSwitch([sender.title]) } }
+    @objc func pick(_ sender: NSMenuItem) {
+        if sender.state != .on, let name = sender.representedObject as? String { runSwitch([name]) }
+    }
     @objc func pickCli(_ sender: NSMenuItem) { if sender.state != .on { runSwitch(["--cli", sender.title]) } }
     @objc func next() { runSwitch([]) }
 }

@@ -2,7 +2,8 @@
 
 Switch the **Claude desktop app** and the **`claude` CLI** between your accounts with one keystroke. Everything else (settings, skills, plugins, hooks, `CLAUDE.md`, MCP servers, chat history) stays exactly as it is, because it lives on your Mac and isn't tied to an account.
 
-- **Menu bar:** `✳︎ main` shows the active account. Click it to pick another account.
+- **Menu bar:** `✳︎ main 3%·81%` shows the active account and its 5-hour and weekly usage. Click it to see every account's usage and pick one.
+- **Limit warning:** a notification when you pass 90% of the 5-hour limit, with the other accounts' usage.
 - **Hotkey:** **⌃⌥⌘S** switches to the next account.
 - **Both at once:** keep the app on one account and the terminal on another (`--cli`). The menu bar then shows `✳︎ main · ⌨ work`.
 - **Shared chats:** Code chats you start on one account show up, and can be continued, on the others.
@@ -45,6 +46,7 @@ If you use the `claude` CLI, run `/login` there once for each account. After tha
 | `claude-switch NAME` | Switch both to `NAME` |
 | `claude-switch --cli [NAME]` | Switch only the terminal `claude` login. The app keeps running |
 | `claude-switch list` | List saved accounts (`*` = app, `>` = terminal) |
+| `claude-switch usage [--json]` | 5-hour and weekly usage for each account, with when it was last seen |
 | `claude-switch save NAME` | Save the current login as `NAME` |
 | `claude-switch add NAME` | Save the current login, then log out locally so you can log in to a new account |
 | `claude-switch share-chats` | Link every account's Code chat list to the current one. New accounts are linked on their next switch |
@@ -61,12 +63,24 @@ claude-switch --cli work    # app stays on main, terminal claude now uses work
 
 Restart any running terminal `claude` sessions afterwards so they pick up the new login. A normal `claude-switch NAME` puts both back on the same account.
 
+### Usage
+
+```
+$ claude-switch usage
+* main         5-hour   3%   week  81%   (Wed 14:31)
+  work         5-hour  28%   week  71%   (Wed 14:18)
+```
+
+The numbers come from `plan-usage-history.json`, which the desktop app writes while it runs. Reading it makes no network requests and touches no tokens. That file only tags samples by organization, so two accounts in the same organization get mixed together. `claude-switch` records when each account becomes active and assigns samples by time. When you switch away from an account, its last reading is kept. A 5-hour reading older than 5 hours shows as 0%, because that window has reset since.
+
+The numbers are as fresh as the app's last check (the time is shown next to them). An account you haven't used since installing 1.2.0 shows `—` until its first switch.
+
 ## How it works
 
 A switch saves the live login into `~/.claude-switch/<name>/`, closes Claude, puts the target account's login in place and reopens Claude. The login lives in two places:
 
 - **Desktop app:** the `Cookies` database plus the `oauth:tokenCache*` and `lastKnownAccountUuid` keys in `config.json`, under `~/Library/Application Support/Claude/`.
-- **CLI:** the `Claude Code-credentials` Keychain item and `oauthAccount` in `~/.claude.json`. Each saved copy is kept in the Keychain as `claude-switch / <name>`.
+- **CLI:** the `claudeAiOauth` entry inside the `Claude Code-credentials` Keychain item, plus `oauthAccount` in `~/.claude.json`. That Keychain item also holds connector and MCP logins (`mcpOAuth`). Those aren't tied to a Claude account, so they're never swapped and stay shared. Each saved account token is kept in the Keychain as `claude-switch / <name>`.
 
 The app never logs out on the server, so saved logins stay valid. If Claude refuses to quit (for example because sessions are running), the switch forces it to close after about 8 seconds. Only one switch runs at a time.
 

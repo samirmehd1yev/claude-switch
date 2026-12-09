@@ -7,12 +7,13 @@
 #   claude-switch save NAME      save the account you're logged into now as NAME
 #   claude-switch add NAME       save current, then log out locally so you can log in to NAME
 #   claude-switch list           show saved accounts (* = app, > = terminal)
+#   claude-switch usage [--json] 5-hour and weekly usage per account (last seen by the desktop app)
 #   claude-switch share-chats    show the same Code chat list on every saved account
 #   claude-switch menubar        build the menu-bar app (⌃⌥⌘S) and start it at login; 'menubar remove' undoes
 #   claude-switch update         install the latest release
 #   claude-switch version
 set -euo pipefail
-VERSION=1.1.1
+VERSION=1.2.0
 REPO=samirmehd1yev/claude-switch
 DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
 APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
@@ -76,25 +77,100 @@ save_app() {
 load_app() {  # app must be closed
   rm -f "$APP/Cookies-journal"
   if [ -f "$DIR/$1/Cookies" ]; then cp "$DIR/$1/Cookies" "$APP/Cookies"; else rm -f "$APP/Cookies"; fi
-  state load-app "$1"; echo "$1" > "$DIR/current"
+  state load-app "$1"; echo "$1" > "$DIR/current"; mark_active "$1"
 }
-save_cli() {
-  mkdir -p "$DIR/$1"; state save-cli "$1"; chmod -R go-rwx "$DIR/$1"
-  # ponytail: secret is briefly visible to `ps` on this Mac while `security` runs; fine for a single-user laptop
-  if s=$(security find-generic-password -s "$KC" -a "$USER" -w 2>/dev/null); then
-    security add-generic-password -U -s "$STORE" -a "$1" -w "$s"
-  else
-    security delete-generic-password -s "$STORE" -a "$1" >/dev/null 2>&1 || true
-  fi
+
+# The CLI's Keychain item is one JSON blob: the Claude login (claudeAiOauth) plus connector/MCP logins
+# (mcpOAuth). Only claudeAiOauth belongs to an account; everything else stays shared and is never swapped.
+keychain() {  # keychain save|load NAME
+  python3 - "$1" "$2" "$KC" "$STORE" <<'PY'
+import json, os, subprocess, sys
+act, name, live_svc, store_svc = sys.argv[1:]
+user = os.environ["USER"]
+def get(svc, acct):
+    r = subprocess.run(["security", "find-generic-password", "-s", svc, "-a", acct, "-w"], capture_output=True, text=True)
+    if r.returncode: return None
+    try: return json.loads(r.stdout)
+    except ValueError: sys.exit(f"Keychain item '{svc}' isn't JSON; not touching it")
+def put(svc, acct, obj):  # ponytail: the secret is briefly visible to `ps` while `security` runs; fine on a single-user Mac
+    subprocess.run(["security", "add-generic-password", "-U", "-s", svc, "-a", acct, "-w", json.dumps(obj, separators=(",", ":"))],
+                   check=True, capture_output=True)
+live = get(live_svc, user)
+if act == "save":
+    tok = (live or {}).get("claudeAiOauth")
+    if tok: put(store_svc, name, {"claudeAiOauth": tok})
+    else: subprocess.run(["security", "delete-generic-password", "-s", store_svc, "-a", name], capture_output=True)
+else:
+    tok = (get(store_svc, name) or {}).get("claudeAiOauth")
+    blob = dict(live or {})
+    if tok: blob["claudeAiOauth"] = tok
+    else: blob.pop("claudeAiOauth", None)
+    if live is not None or tok: put(live_svc, user, blob)
+PY
 }
-load_cli() {
-  state load-cli "$1"
-  if s=$(security find-generic-password -s "$STORE" -a "$1" -w 2>/dev/null); then
-    security add-generic-password -U -s "$KC" -a "$USER" -w "$s"
-  else
-    security delete-generic-password -s "$KC" -a "$USER" >/dev/null 2>&1 || true
-  fi
-  echo "$1" > "$DIR/current-cli"
+save_cli() { mkdir -p "$DIR/$1"; state save-cli "$1"; chmod -R go-rwx "$DIR/$1"; keychain save "$1"; }
+load_cli() { state load-cli "$1"; keychain load "$1"; echo "$1" > "$DIR/current-cli"; }
+
+# Usage: the desktop app writes 5-hour (fh) and weekly (sd) usage % samples to plan-usage-history.json,
+# tagged only by organization, so accounts in one org get mixed. We record when each account became
+# active and attribute samples by time; when an account is switched away from, its last sample is kept.
+mark_active() { python3 -c 'import time; print(int(time.time() * 1000))' > "$DIR/$1/active-since"; }
+usage() {  # usage MODE [NAME]: MODE = text | json | notify | snapshot (keep NAME's latest sample)
+  python3 - "$DIR" "$APP/plan-usage-history.json" "$(cur)" "$1" "${2:-}" <<'PY'
+import json, os, subprocess, sys, time
+D, hist, cur, mode, only = sys.argv[1:]
+now = time.time() * 1000
+try: samples = json.load(open(hist)).get("samples", [])
+except (OSError, ValueError): samples = []
+def read(n, f):
+    try: return open(os.path.join(D, n, f)).read()
+    except OSError: return None
+def latest(n):  # newest sample taken while n was the app's account
+    since = read(n, "active-since")
+    if since is None and n == cur:  # set up before 1.2.0: the last switch wrote `current`
+        try: since = os.path.getmtime(os.path.join(D, "current")) * 1000
+        except OSError: pass
+    if since is None: return None
+    c = [s for s in samples if s.get("t", 0) >= float(since)]
+    return max(c, key=lambda s: s["t"]) if c else None
+def kept(n):
+    k = read(n, "usage.json")
+    return json.loads(k) if k else None
+if mode == "snapshot":
+    s = latest(only)
+    if s: open(os.path.join(D, only, "usage.json"), "w").write(json.dumps(s))
+    sys.exit()
+rows = []
+for n in sorted(x for x in os.listdir(D) if not x.startswith(".") and os.path.isdir(os.path.join(D, x))):
+    s = (latest(n) if n == cur else None) or kept(n)
+    fh = wk = t = None
+    if s:
+        t, u = s["t"], s.get("u", {})
+        fh, wk = u.get("fh"), u.get("sd")
+        if fh is not None and now - t > 5 * 3600e3: fh = 0      # the 5-hour window has rolled over since
+        if wk is not None and now - t > 7 * 86400e3: wk = 0     # so has the weekly one
+    rows.append({"name": n, "current": n == cur, "five_hour": fh, "week": wk, "as_of": t})
+if mode == "json":
+    print(json.dumps(rows))
+elif mode == "text":
+    pct = lambda v: "  —" if v is None else f"{v:3d}%"
+    for r in rows:
+        when = time.strftime("%a %H:%M", time.localtime(r["as_of"] / 1000)) if r["as_of"] else "no data yet"
+        print(f"{'*' if r['current'] else ' '} {r['name']:<12} 5-hour {pct(r['five_hour'])}   week {pct(r['week'])}   ({when})")
+    print("(* = app account; the desktop app refreshes usage every few minutes while it runs)")
+elif mode == "notify":  # warn once an hour while the app's account is at >= 90% of its 5-hour limit
+    me = next((r for r in rows if r["current"]), None)
+    if not me or (me["five_hour"] or 0) < 90: sys.exit()
+    try:
+        if now - float(open(os.path.join(D, ".warned")).read()) < 3600e3: sys.exit()
+    except (OSError, ValueError): pass
+    open(os.path.join(D, ".warned"), "w").write(str(int(now)))
+    others = ", ".join(f"{r['name']} {r['five_hour']}%" if r["five_hour"] is not None else f"{r['name']} ?" for r in rows if not r["current"])
+    msg = f"{me['name']} is at {me['five_hour']}% of its 5-hour limit." + (f" {others}. Press ⌃⌥⌘S to switch." if others else "")
+    print(msg)
+    if not os.environ.get("CLAUDE_SWITCH_APP"):
+        subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "Claude Switch"'], capture_output=True)
+PY
 }
 
 # Desktop Code chats are listed per account in claude-code-sessions/<accountUuid>/. Point every saved
@@ -210,7 +286,9 @@ target() {  # $1 = requested name (may be empty), $2 = current; prints a valid s
 
 case "${1:-}" in
   save) valid "${2:?usage: claude-switch save NAME}"; save_app "$2"; save_cli "$2"
+        [ "$(cur)" = "$2" ] && [ -f "$DIR/$2/active-since" ] || mark_active "$2"   # re-saving keeps its usage history
         echo "$2" > "$DIR/current"; echo "$2" > "$DIR/current-cli"; echo "Saved current login as '$2'" ;;
+  usage) case "${2:-}" in --json) usage json ;; --notify) usage notify ;; *) usage text ;; esac ;;
   list) a=$(cur); c=$(cur_cli)
         profiles | while read -r n; do printf '%s%s %s\n' "$([ "$n" = "$a" ] && echo '*' || echo ' ')" "$([ "$n" = "$c" ] && echo '>' || echo ' ')" "$n"; done
         echo "(* = app, > = terminal)" ;;
@@ -218,7 +296,7 @@ case "${1:-}" in
   menubar) menubar "${2:-}" ;;
   update) update ;;
   version|--version|-v) echo "claude-switch $VERSION" ;;
-  -h|--help|help) sed -n '2,14p' "$0" ;;
+  -h|--help|help) sed -n '2,15p' "$0" ;;
   --cli)
     c=$(cur_cli); [ -n "$c" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
     t=$(target "${2:-}" "$c"); [ "$t" = "$c" ] && { echo "Terminal already on '$t'"; exit 0; }
@@ -227,14 +305,15 @@ case "${1:-}" in
   add)
     valid "${2:?usage: claude-switch add NAME}"; [ -n "$(cur)" ] || { echo "Run 'claude-switch save NAME' for this account first"; exit 1; }
     detach "$@"; lock
-    save_app "$(cur)"; save_cli "$(cur_cli)"; quit_app; mkdir -p "$DIR/$2"; load_app "$2"; load_cli "$2"; open_app
+    save_app "$(cur)"; save_cli "$(cur_cli)"; quit_app; usage snapshot "$(cur)"
+    mkdir -p "$DIR/$2"; load_app "$2"; load_cli "$2"; open_app
     notify "Log in with the '$2' account in Claude (and run /login in terminal claude)" ;;
   *)
     a=$(cur); [ -n "$a" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
     t=$(target "${1:-}" "$a"); c=$(cur_cli)
     [ "$t" = "$a" ] && [ "$t" = "$c" ] && { echo "Already on '$t'"; exit 0; }
     detach "$t"; lock
-    save_app "$a"; save_cli "$c"; quit_app; load_app "$t"; load_cli "$t"
+    save_app "$a"; save_cli "$c"; quit_app; usage snapshot "$a"; load_app "$t"; load_cli "$t"
     [ -f "$DIR/.share-chats" ] && { share_chats || true; }
     open_app
     notify "Now using '$t'" ;;
