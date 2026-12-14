@@ -3,7 +3,8 @@
 Switch the **Claude desktop app** and the **`claude` CLI** between your accounts with one keystroke. Everything else (settings, skills, plugins, hooks, `CLAUDE.md`, MCP servers, chat history) stays exactly as it is, because it lives on your Mac and isn't tied to an account.
 
 - **Menu bar:** `✳︎ main 3%·81%` shows the active account and its 5-hour and weekly usage. Click it to see every account's usage and pick one.
-- **Limit warning:** a notification when you pass 90% of the 5-hour limit, with the other accounts' usage.
+- **Auto-switch:** when an account reaches its limit, terminal `claude` moves to the account with the most room left. The app gets a notification, or switches too if you allow it. Optionally, it moves back to your preferred account once that account has room again.
+- **Limit warning:** a notification when you reach a limit, naming the best account to switch to.
 - **Hotkey:** **⌃⌥⌘S** switches to the next account.
 - **Both at once:** keep the app on one account and the terminal on another (`--cli`). The menu bar then shows `✳︎ main · ⌨ work`.
 - **Shared chats:** Code chats you start on one account show up, and can be continued, on the others.
@@ -47,6 +48,9 @@ If you use the `claude` CLI, run `/login` there once for each account. After tha
 | `claude-switch --cli [NAME]` | Switch only the terminal `claude` login. The app keeps running |
 | `claude-switch list` | List saved accounts (`*` = app, `>` = terminal) |
 | `claude-switch usage [--json]` | 5-hour and weekly usage for each account, with when it was last seen |
+| `claude-switch best` | Switch the app and the terminal to the account with the most room left |
+| `claude-switch auto [on\|off]` | Turn automatic switching on or off. With no argument, shows the settings and what it would do right now |
+| `claude-switch log [N]` | The last N switches: when, from, to, and why (default 20) |
 | `claude-switch save NAME` | Save the current login as `NAME` |
 | `claude-switch add NAME` | Save the current login, then log out locally so you can log in to a new account |
 | `claude-switch share-chats` | Link every account's Code chat list to the current one. New accounts are linked on their next switch |
@@ -62,6 +66,27 @@ claude-switch --cli work    # app stays on main, terminal claude now uses work
 ```
 
 Restart any running terminal `claude` sessions afterwards so they pick up the new login. A normal `claude-switch NAME` puts both back on the same account.
+
+### Auto-switch
+
+```bash
+claude-switch auto on                              # defaults: 5-hour 90%, week 95%
+claude-switch auto on --five-hour 85 --week 90     # your own limits
+claude-switch auto on --prefer main,work           # use main first, then work; others only when both are full
+claude-switch auto on --app                        # also switch the desktop app automatically (restarts Claude)
+claude-switch auto                                 # settings, every account's usage, and what it would do now
+claude-switch auto off
+```
+
+The menu-bar app checks once a minute (**Auto-switch at usage limits** turns it on or off there too):
+
+- **When the terminal's account reaches a limit,** terminal `claude` moves to the best other account: preferred accounts first, then the most room left. The app keeps running. Restart any running `claude` sessions to pick up the new login.
+- **When the app's account reaches a limit,** you get a notification naming the best account, and **Switch to best account** in the menu does it in one click. With `--app`, the app switches by itself. That restarts Claude, which is why it's off by default.
+- **Accounts never chosen:** any account that is over either limit, and any account without a saved login for that side (app or terminal), so an automatic switch can never log you out.
+- **Moving back:** with `--prefer`, once a preferred account is well under its limits again (20 points under on the 5-hour limit, 5 on the week) and at least 15 minutes have passed since the last automatic move, it moves back.
+- **When every account is full,** nothing moves, and the notification says which account frees up first.
+
+Every switch, manual or automatic, is recorded in `~/.claude-switch/switch.log` with the time, the accounts and the reason, and never any tokens. A switch that fails partway puts the previous account back.
 
 ### Usage
 

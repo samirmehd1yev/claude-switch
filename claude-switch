@@ -7,13 +7,17 @@
 #   claude-switch save NAME      save the account you're logged into now as NAME
 #   claude-switch add NAME       save current, then log out locally so you can log in to NAME
 #   claude-switch list           show saved accounts (* = app, > = terminal)
-#   claude-switch usage [--json] 5-hour and weekly usage per account (last seen by the desktop app)
+#   claude-switch usage [--json] 5-hour and weekly usage per account (live, or last seen by the desktop app)
+#   claude-switch best           switch app + terminal to the account with the most room left
+#   claude-switch auto [on|off]  automatic switching at usage limits; no argument shows settings and plan
+#        auto on [--five-hour N] [--week N] [--prefer a,b] [--app|--no-app]
+#   claude-switch log [N]        last N switches (default 20)
 #   claude-switch share-chats    show the same Code chat list on every saved account
 #   claude-switch menubar        build the menu-bar app (⌃⌥⌘S) and start it at login; 'menubar remove' undoes
 #   claude-switch update         install the latest release
 #   claude-switch version
 set -euo pipefail
-VERSION=1.3.0
+VERSION=1.4.0
 REPO=samirmehd1yev/claude-switch
 DIR="${CLAUDE_SWITCH_DIR:-$HOME/.claude-switch}"
 APP="${CLAUDE_SWITCH_APP:-$HOME/Library/Application Support/Claude}"   # env overrides exist for testing only
@@ -28,6 +32,11 @@ cur_cli() { cat "$DIR/current-cli" 2>/dev/null || cur; }
 valid() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "name must be letters, digits, - or _" >&2; exit 1; }; }
 notify() { osascript -e "display notification \"$1\" with title \"Claude Switch\"" 2>/dev/null || true; echo "$1"; }
 profiles() { for n in "$DIR"/*/; do [ -d "$n" ] && basename "$n"; done; return 0; }  # glob skips .dot dirs
+slog() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$DIR/switch.log"; }  # names and results only, never secrets
+# Which accounts have a saved login that a switch can restore (comma lists for the auto-switch planner).
+has_app_login() { [ -f "$DIR/$1/Cookies" ] && grep -q lastKnownAccountUuid "$DIR/$1/state.json" 2>/dev/null; }
+has_cli_login() { security find-generic-password -s "$STORE" -a "$1" -w 2>/dev/null | grep -q refreshToken; }
+logins() { local n a="" c=""; for n in $(profiles); do has_app_login "$n" && a+="$n,"; has_cli_login "$n" && c+="$n,"; done; echo "$a $c"; }
 next_after() { local all; all=$(profiles); printf '%s\n%s\n' "$all" "$all" | awk -v c="$1" 'f&&$0!=c{print;exit} $0==c{f=1}'; }
 
 quit_app() {
@@ -76,7 +85,8 @@ save_app() {
 }
 load_app() {  # app must be closed
   rm -f "$APP/Cookies-journal"
-  if [ -f "$DIR/$1/Cookies" ]; then cp "$DIR/$1/Cookies" "$APP/Cookies"; else rm -f "$APP/Cookies"; fi
+  if [ -f "$DIR/$1/Cookies" ]; then cp "$DIR/$1/Cookies" "$APP/Cookies.switch-tmp" && mv -f "$APP/Cookies.switch-tmp" "$APP/Cookies"
+  else rm -f "$APP/Cookies"; fi
   state load-app "$1"; echo "$1" > "$DIR/current"; mark_active "$1"
 }
 
@@ -227,6 +237,124 @@ elif mode == "notify":  # warn once an hour while the app's account is at >= 90%
 PY
 }
 
+# Auto-switch planner. Settings in $DIR/.auto.json. Reads usage rows on stdin and prints actions:
+#   CLI <name> <why>   move terminal claude (safe: the app keeps running)
+#   APP <name> <why>   full switch (restarts the app; only with --app, since it interrupts work)
+#   NOTIFY <text>      tell the user (at most once an hour)
+# An account is "over" at or past either limit. Targets must be under both limits and have a saved login.
+# Ranking: preferred accounts first (in order), then accounts with known usage, then the most room left.
+# When a preferred account frees up well below its limits (20 points under for 5-hour, 5 for week) and
+# the last automatic move was over 15 minutes ago, the terminal (and the app with --app) moves back.
+plan() {  # plan tick|best|status
+  local l rows; l=$(logins); rows=$(usage json)   # stdin carries the script itself, so rows go via the environment
+  CS_ROWS="$rows" python3 - "$DIR" "$1" "$(cur)" "$(cur_cli)" "${l% *}" "${l#* }" <<'PY'
+import json, os, sys, time
+D, mode, cur, cur_cli, app_ok, cli_ok = sys.argv[1:]
+R = {r["name"]: r for r in json.loads(os.environ["CS_ROWS"])}
+app_ok, cli_ok = set(filter(None, app_ok.split(","))), set(filter(None, cli_ok.split(",")))
+try: cfg = json.load(open(os.path.join(D, ".auto.json")))
+except (OSError, ValueError): cfg = {}
+on, app_auto = cfg.get("enabled", False), cfg.get("app", False)
+T5, TW, prefer = cfg.get("five_hour", 90), cfg.get("week", 95), [p for p in cfg.get("prefer", []) if p in R]
+now, dry = time.time(), mode == "status"
+pct = lambda v: "?" if v is None else f"{v}%"
+def over(n): r = R[n]; return (r["five_hour"] or 0) >= T5 or (r["week"] or 0) >= TW
+def roomy(n): r = R[n]; return r["five_hour"] is not None and r["five_hour"] < T5 - 20 and (r["week"] or 0) < TW - 5
+def rank(n):
+    r = R[n]
+    return (prefer.index(n) if n in prefer else len(prefer), r["five_hour"] is None and r["week"] is None,
+            max(r["five_hour"] or 0, r["week"] or 0))
+def best(ok, include=None):
+    c = [n for n in R if n in ok and not over(n)] + ([include] if include in R and not over(include) else [])
+    return min(set(c), key=rank) if c else None
+def why(n):
+    r = R[n]
+    return f"{n} is at {pct(r['five_hour'])} of its 5-hour limit" if (r["five_hour"] or 0) >= T5 else f"{n} is at {pct(r['week'])} of its weekly limit"
+def desc(n): return f"{n} (5-hour {pct(R[n]['five_hour'])}, week {pct(R[n]['week'])})"
+def stamp(f, write=False):
+    p = os.path.join(D, f)
+    if write and not dry: open(p, "w").write(str(now))
+    try: return float(open(p).read())
+    except (OSError, ValueError): return 0
+out = []
+def act(kind, n, text):
+    out.append(f"{kind} {n} {text}")
+    if kind in ("CLI", "APP"): stamp(f".auto-{kind.lower()}", write=True)
+def note(text):
+    if dry or now - stamp(".auto-warned") >= 3600:
+        out.append(f"NOTIFY {text}"); stamp(".auto-warned", write=True)
+def full_msg():
+    resets = sorted((r["five_resets"], n) for n, r in R.items() if r["five_resets"])
+    return "All accounts are near their limits." + (f" {resets[0][1]} frees up at {time.strftime('%H:%M', time.localtime(resets[0][0]))}." if resets else "")
+
+if mode == "best":  # the explicit button: most room left wins, preferences only steer automatic moves
+    prefer = []
+    t = best(app_ok, include=cur)
+    print(f"APP {t} most room left" if t and t != cur else (f"NONE already on the best account ({desc(cur)})" if t else f"NONE {full_msg()}"))
+    sys.exit()
+
+if cur in R and over(cur):                                    # the app's account is at a limit
+    t = best(app_ok - {cur})
+    if t and on and app_auto: act("APP", t, f"({why(cur)})")
+    elif t: note(f"{why(cur)}. Best now: {desc(t)}. Use 'Switch to best account' in the menu bar.")
+    else: note(full_msg())
+elif on and app_auto and prefer and cur in R:                 # move the app back to a preferred account
+    t = best(app_ok)
+    if t and rank(t) < rank(cur) and roomy(t) and now - stamp(".auto-app") > 900: act("APP", t, f"(preferred account {t} has room again)")
+
+if on and not any(o.startswith("APP ") for o in out) and cur_cli in R:
+    if over(cur_cli):                                         # the terminal's account is at a limit
+        t = best(cli_ok - {cur_cli})
+        if t: act("CLI", t, f"({why(cur_cli)})")
+        elif not any(o.startswith("NOTIFY") for o in out): note(full_msg())
+    elif prefer:                                              # move the terminal back to a preferred account
+        t = best(cli_ok)
+        if t and rank(t) < rank(cur_cli) and roomy(t) and now - stamp(".auto-cli") > 900:
+            act("CLI", t, f"(preferred account {t} has room again)")
+
+if mode == "status":
+    print(f"Auto-switch: {'on' if on else 'off'} (terminal: {'automatic' if on else 'off'}; app: {'automatic, restarts Claude' if on and app_auto else 'notification only'})")
+    print(f"Limits: 5-hour {T5}%, week {TW}%   Preferred: {', '.join(prefer) or 'none (most room left wins)'}")
+    print(f"Accounts: " + "; ".join(desc(n) + ("" if n in app_ok else " [no saved app login]") + ("" if n in cli_ok or n == cur_cli else " [no saved terminal login]") for n in sorted(R)))
+    print("Right now: " + ("; ".join(o.split(" ", 1)[1] if o.startswith("NOTIFY") else f"would move {'terminal' if o.startswith('CLI') else 'app + terminal'} to {o.split()[1]} {o.split(' ', 2)[2]}" for o in out) or "no change needed"))
+else:
+    print("\n".join(out))
+PY
+}
+
+auto_cmd() {
+  case "${1:-}" in
+    on|off) python3 - "$DIR/.auto.json" "$@" <<'PY'
+import json, sys
+p, args = sys.argv[1], sys.argv[2:]
+try: c = json.load(open(p))
+except (OSError, ValueError): c = {}
+c["enabled"] = args[0] == "on"
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("--five-hour", "--week"): c[a[2:].replace("-", "_")] = max(1, min(100, int(args[i + 1]))); i += 1
+    elif a == "--prefer": c["prefer"] = [x for x in args[i + 1].split(",") if x]; i += 1
+    elif a in ("--app", "--no-app"): c["app"] = a == "--app"
+    else: sys.exit(f"unknown option {a}")
+    i += 1
+json.dump(c, open(p, "w"), indent=2)
+PY
+       slog "auto-switch $1"; plan status ;;
+    tick)  # run by the menu-bar app every minute
+      [ -d "$DIR/.lock" ] && return 0   # a switch is in progress
+      plan tick | while read -r kind name rest; do
+        case "$kind" in
+          CLI) CLAUDE_SWITCH_REASON="auto $rest" "$0" --cli "$name" >/dev/null && notify "Terminal claude moved to '$name' $rest. Restart running claude sessions." ;;
+          APP) CLAUDE_SWITCH_REASON="auto $rest" "$0" "$name" >/dev/null; notify "Switching Claude to '$name' $rest" ;;
+          NOTIFY) notify "$name $rest" ;;
+        esac
+      done ;;
+    "") plan status ;;
+    *) echo "usage: claude-switch auto [on|off|tick] [--five-hour N] [--week N] [--prefer a,b] [--app|--no-app]"; exit 1 ;;
+  esac
+}
+
 # Desktop Code chats are listed per account in claude-code-sessions/<accountUuid>/. Point every saved
 # account at the current account's folder (merging their chats in first) so all accounts see one list.
 # The transcripts themselves live in ~/.claude/projects and are already shared.
@@ -347,28 +475,39 @@ case "${1:-}" in
         profiles | while read -r n; do printf '%s%s %s\n' "$([ "$n" = "$a" ] && echo '*' || echo ' ')" "$([ "$n" = "$c" ] && echo '>' || echo ' ')" "$n"; done
         echo "(* = app, > = terminal)" ;;
   share-chats) share_chats ;;
+  auto) shift; auto_cmd "$@" ;;
+  best) read -r kind name rest < <(plan best)
+        if [ "$kind" = APP ]; then CLAUDE_SWITCH_REASON="best: $rest" exec "$0" "$name"; else echo "$name $rest"; fi ;;
+  log) tail -n "${2:-20}" "$DIR/switch.log" 2>/dev/null || echo "No switches logged yet" ;;
   menubar) menubar "${2:-}" ;;
   update) update ;;
   version|--version|-v) echo "claude-switch $VERSION" ;;
-  -h|--help|help) sed -n '2,15p' "$0" ;;
+  -h|--help|help) sed -n '2,19p' "$0" ;;
   --cli)
     c=$(cur_cli); [ -n "$c" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
     t=$(target "${2:-}" "$c"); [ "$t" = "$c" ] && { echo "Terminal already on '$t'"; exit 0; }
-    lock; save_cli "$c"; load_cli "$t"
-    notify "Terminal claude now uses '$t' (restart running claude sessions)" ;;
+    lock; save_cli "$c"; load_cli "$t"; slog "terminal  $c → $t  ${CLAUDE_SWITCH_REASON:-manual}"
+    if has_cli_login "$t"; then notify "Terminal claude now uses '$t' (restart running claude sessions)"
+    else notify "Terminal claude is on '$t', which has no saved terminal login yet: run claude, then /login"; fi ;;
   add)
     valid "${2:?usage: claude-switch add NAME}"; [ -n "$(cur)" ] || { echo "Run 'claude-switch save NAME' for this account first"; exit 1; }
     detach "$@"; lock
     save_app "$(cur)"; save_cli "$(cur_cli)"; quit_app; usage snapshot "$(cur)"
-    mkdir -p "$DIR/$2"; load_app "$2"; load_cli "$2"; open_app
+    mkdir -p "$DIR/$2"; load_app "$2"; load_cli "$2"; open_app; slog "add       $2"
     notify "Log in with the '$2' account in Claude (and run /login in terminal claude)" ;;
   *)
     a=$(cur); [ -n "$a" ] || { echo "Run 'claude-switch save NAME' first"; exit 1; }
     t=$(target "${1:-}" "$a"); c=$(cur_cli)
     [ "$t" = "$a" ] && [ "$t" = "$c" ] && { echo "Already on '$t'"; exit 0; }
+    has_app_login "$t" || { echo "No saved app login for '$t'. Use 'claude-switch add $t' to log in to it."; exit 1; }
     detach "$t"; lock
-    save_app "$a"; save_cli "$c"; quit_app; usage snapshot "$a"; load_app "$t"; load_cli "$t"
+    save_app "$a"; save_cli "$c"; quit_app; usage snapshot "$a"
+    set +e; ( set -e; load_app "$t"; load_cli "$t" ); rc=$?; set -e
+    if [ "$rc" -ne 0 ]; then   # put the previous account back rather than leave a half-switched login
+      load_app "$a"; load_cli "$c"; open_app; slog "app+term  $a → $t  FAILED, rolled back to $a"
+      notify "Switch to '$t' failed; still on '$a'"; exit 1
+    fi
     [ -f "$DIR/.share-chats" ] && { share_chats || true; }
-    open_app
+    open_app; slog "app+term  $a → $t  ${CLAUDE_SWITCH_REASON:-manual}"
     notify "Now using '$t'" ;;
 esac

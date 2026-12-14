@@ -119,4 +119,47 @@ S=$T/app/claude-code-sessions
 $CS b >/dev/null; $CS share-chats >/dev/null
 [ -d "$S/uuid-a" ] && [ ! -L "$S/uuid-a" ] && [ "$(ls "$S/uuid-a/org" | wc -l | tr -d ' ')" = 2 ] \
   && echo "ok   share-chats from the linked account makes no loop" || fail "share-chats loop"
+
+# Auto-switch. Usage per account is set directly as a fresh live reading; terminal logins as saved tokens.
+setu() { python3 - "$T/profiles/$1" "$2" "$3" <<'PY'
+import json, os, sys, time
+d, fh, wk = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); os.makedirs(d, exist_ok=True)
+json.dump({"fetched": time.time() * 1000, "five_hour": fh, "five_resets": time.time() + 7200, "week": wk,
+           "week_resets": time.time() + 86400}, open(f"{d}/live.json", "w"))
+PY
+}
+store() { security add-generic-password -U -s "$STORE" -a "$1" -w "{\"claudeAiOauth\":{\"t\":\"cli-$1\",\"refreshToken\":\"r-$1\"}}"; }
+on_cli() { cat "$T/profiles/current-cli"; }
+on_app() { cat "$T/profiles/current"; }
+mkdir -p "$T/profiles/c"; store a; store b          # c: no saved logins at all
+$CS b >/dev/null 2>&1 || true; rm -f "$T/profiles/.auto-"*
+setu a 30 40; setu b 92 50; setu c 5 5
+out=$($CS auto tick)
+[ "$(on_cli)" = b ] && echo "$out" | grep -q "b is at 92% of its 5-hour limit. Best now: a" \
+  && echo "ok   auto off: only a notification naming the best account" || fail "auto off: cli=$(on_cli) out=$out"
+$CS auto on --prefer a,b --five-hour 90 --week 95 | grep -q "would move terminal to a" \
+  && echo "ok   auto status previews the move" || fail "auto status"
+$CS auto tick >/dev/null
+[ "$(on_cli)" = a ] && [ "$(on_app)" = b ] && echo "ok   at the limit the terminal moves, the app stays" || fail "auto move: cli=$(on_cli) app=$(on_app)"
+grep -q "terminal  b → a  auto" "$T/profiles/switch.log" && echo "ok   automatic move is logged" || fail "log"
+grep -q "r-a\|cli-a\|refresh" "$T/profiles/switch.log" && fail "log leaked a token" || echo "ok   log holds no tokens"
+[ "$(cd "$T/profiles" && /bin/ls -d c)" = c ] && [ "$(on_cli)" != c ] && echo "ok   accounts without a saved login are never picked" || fail "picked c"
+setu b 10 10; $CS --cli b >/dev/null
+$CS auto tick >/dev/null; [ "$(on_cli)" = b ] && echo "ok   no move back within 15 minutes of the last one" || fail "cooldown"
+echo 0 > "$T/profiles/.auto-cli"; setu a 10 10
+$CS auto tick >/dev/null; [ "$(on_cli)" = a ] && echo "ok   moves back to the preferred account once it has room" || fail "return: $(on_cli)"
+setu a 95 50; setu b 91 99; rm -f "$T/profiles/.auto-warned"
+out=$($CS auto tick); [ "$(on_cli)" = a ] && echo "$out" | grep -q "All accounts are near their limits" \
+  && echo "ok   all accounts full: stays put and says so" || fail "all full: $out"
+$CS a >/dev/null; setu a 20 20; setu b 5 5; $CS best >/dev/null 2>&1 || true
+[ "$(on_app)" = b ] && [ "$(on_cli)" = b ] && echo "ok   best switches to the account with the most room" || fail "best: app=$(on_app)"
+out=$($CS c 2>&1 || true); echo "$out" | grep -q "No saved app login for 'c'" && [ "$(on_app)" = b ] && echo "ok   refuses to switch to an account with no saved login" || fail "no-login guard"
+cp "$T/profiles/a/state.json" "$T/state.bak"; echo '{"desktop": {"lastKnownAccountUuid": broken' > "$T/profiles/a/state.json"
+$CS a >/dev/null 2>&1 && fail "broken switch reported success"
+[ "$(on_app)" = b ] && [ "$(live)" = "b/cli-b/1" ] && grep -q "FAILED, rolled back to b" "$T/profiles/switch.log" \
+  && echo "ok   a failed switch rolls back to the previous account" || fail "rollback: app=$(on_app) live=$(live)"
+cp "$T/state.bak" "$T/profiles/a/state.json"
+$CS auto on --app >/dev/null; setu b 96 10; setu a 10 10; rm -f "$T/profiles/.auto-"*
+$CS auto tick >/dev/null; [ "$(on_app)" = a ] && [ "$(on_cli)" = a ] && echo "ok   with --app the whole app switches at the limit" || fail "--app: app=$(on_app)"
+$CS auto off | grep -q "Auto-switch: off" && echo "ok   auto off" || fail "auto off"
 echo "all passed"

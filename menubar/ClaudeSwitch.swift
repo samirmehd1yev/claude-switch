@@ -95,11 +95,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.title = title
     }
 
-    /// Every minute: read per-account usage and let the script warn (once an hour) near the 5-hour limit.
+    /// Every minute: read per-account usage, then let the script warn or auto-switch at the limits.
     func pollUsage() {
         DispatchQueue.global(qos: .utility).async {
             let rows = (try? JSONDecoder().decode([Usage].self, from: output(["usage", "--json"]))) ?? []
-            _ = output(["usage", "--notify"])
+            _ = output(["auto", "tick"])
             DispatchQueue.main.async {
                 self.usage = Dictionary(rows.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
                 self.refresh()
@@ -143,6 +143,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let next = NSMenuItem(title: "Switch to next account   ⌃⌥⌘S", action: #selector(next), keyEquivalent: "")
         next.target = self
         menu.addItem(next)
+        let best = NSMenuItem(title: "Switch to best account (most room left)", action: #selector(switchBest), keyEquivalent: "")
+        best.target = self
+        menu.addItem(best)
+        let auto = NSMenuItem(title: "Auto-switch at usage limits", action: #selector(toggleAuto(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.state = autoEnabled() ? .on : .off
+        menu.addItem(auto)
         menu.addItem(NSMenuItem(title: "Quit Claude Switch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
@@ -151,6 +158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func pickCli(_ sender: NSMenuItem) { if sender.state != .on { runSwitch(["--cli", sender.title]) } }
     @objc func next() { runSwitch([]) }
+    @objc func switchBest() { runSwitch(["best"]) }
+    @objc func toggleAuto(_ sender: NSMenuItem) { runSwitch(["auto", sender.state == .on ? "off" : "on"]) }
+    func autoEnabled() -> Bool {
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: dir + "/.auto.json")),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return false }
+        return o["enabled"] as? Bool ?? false
+    }
 }
 
 let app = NSApplication.shared
